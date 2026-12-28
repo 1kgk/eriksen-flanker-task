@@ -29,7 +29,10 @@ FIELDS = [
     "target", "flankers", "response", "correct", "rt_ms",
 ]
 
+
 class QuitTask(Exception):
+    """Raised when the participant presses Esc to stop the task early."""
+
 
 def flankers_for(condition, target):
     if condition == "congruent":
