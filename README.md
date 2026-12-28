@@ -1,15 +1,22 @@
 # Erikson Flanker Task measuring impulsivity/inhibitory control
-## Recreation in Python for PSY
+### Recreation in Python for PSY
 
-### Info
-6 trials post practice rounds
+## Reference
+
+> Eriksen, B. A., & Eriksen, C. W. (1974). Effects of noise letters upon the
+> identification of a target letter in a nonsearch task. *Perception &
+> Psychophysics, 16*(1), 143–149. https://doi.org/10.3758/BF03203267
+
+## Info
+
+> 6 trials post practice rounds
 
 1. Fixation cross: 500 ms
 2. Arrows: until a response, or 1500 ms at most
 3. Feedback: 600 ms (practice only)
 4. Blank screen: 800–1200 ms, chosen at random
 
-### Example results
+## Example results
 
 condition,target,flankers,response,correct,rt_ms
 neutral,left,neutral,left,1,1313.6
@@ -73,9 +80,3 @@ incongruent,left,right,left,1,575.4
 neutral,left,neutral,left,1,554.6
 incongruent,left,right,left,1,725.9
 incongruent,left,right,left,1,492.6
-
-### Reference
-
-Eriksen, B. A., & Eriksen, C. W. (1974). Effects of noise letters upon the
-identification of a target letter in a nonsearch task. *Perception &
-Psychophysics, 16*(1), 143–149. https://doi.org/10.3758/BF03203267
