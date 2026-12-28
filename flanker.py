@@ -1,93 +1,250 @@
 import argparse
+import csv
 import os
 import random
-from collections import Counter
+import re
+import select
+import shutil
+import sys
+import termios
+import time
+import tty
+from datetime import datetime
+from pathlib import Path
+from statistics import mean
 
-import pytest
+KEYS = {"f": "left", "j": "right"}
+SYMBOLS = {"left": "<", "right": ">", "neutral": "-"}
+CONDITIONS = ("congruent", "incongruent", "neutral")
 
-import flanker
+FIXATION_MS = 500
+RESPONSE_WINDOW_MS = 1500
+ITI_RANGE_MS = (800, 1200)
+FEEDBACK_MS = 600
+PRACTICE_REPS = 2
 
-
-@pytest.mark.parametrize("condition, target, expected", [
-    ("congruent", "left", "left"),
-    ("congruent", "right", "right"),
-    ("incongruent", "left", "right"),
-    ("incongruent", "right", "left"),
-    ("neutral", "left", "neutral"),
-    ("neutral", "right", "neutral"),
-])
-def test_flankers_for(condition, target, expected):
-    assert flanker.flankers_for(condition, target) == expected
-
-
-def test_build_block_is_balanced():
-    counts = Counter(flanker.build_block(random.Random(1), 8))
-    assert len(counts) == 6
-    assert set(counts.values()) == {8}
-
-
-def test_build_block_order_is_reproducible_from_seed():
-    first = flanker.build_block(random.Random(1), 8)
-    assert flanker.build_block(random.Random(1), 8) == first
-    assert flanker.build_block(random.Random(2), 8) != first
+DATA_DIR = Path(__file__).resolve().parent / "data"
+FIELDS = [
+    "participant", "seed", "started", "phase", "block", "trial", "condition",
+    "target", "flankers", "response", "correct", "rt_ms",
+]
 
 
-@pytest.fixture
-def keyboard(monkeypatch):
-    """Replace stdin with a pipe; returns a function that sends key bytes."""
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd) as stdin, os.fdopen(write_fd, "wb", buffering=0) as keys:
-        monkeypatch.setattr("sys.stdin", stdin)
-        yield keys.write
+class QuitTask(Exception):
+    """Raised when the participant presses Esc to stop the task early."""
 
 
-def test_escape_quits(keyboard):
-    keyboard(b"\x1b")
-    with pytest.raises(flanker.QuitTask):
-        flanker.read_keys(1)
+def flankers_for(condition, target):
+    if condition == "congruent":
+        return target
+    if condition == "incongruent":
+        return "right" if target == "left" else "left"
+    return "neutral"
 
 
-def test_arrow_key_is_ignored(keyboard):
-    keyboard(b"\x1b[A")
-    assert flanker.read_keys(1) == ""
+def build_block(rng, reps):
+    trials = [(c, t) for c in CONDITIONS for t in ("left", "right")] * reps
+    rng.shuffle(trials)
+    return trials
 
 
-@pytest.mark.parametrize("response, rt, expected", [
-    ("left", 412.34, {"response": "left", "correct": 1, "rt_ms": 412.3}),
-    ("right", 412.34, {"response": "right", "correct": 0, "rt_ms": 412.3}),
-    (None, None, {"response": "", "correct": 0, "rt_ms": ""}),
-])
-def test_run_trial_scores_response(monkeypatch, response, rt, expected):
-    shown = []
-    monkeypatch.setattr(flanker, "show", lambda text="": shown.append(text))
-    monkeypatch.setattr(flanker, "wait", lambda ms: None)
-    monkeypatch.setattr(flanker, "discard_keys", lambda: None)
-    monkeypatch.setattr(flanker, "get_response", lambda onset: (response, rt))
+def show(text=""):
+    columns, rows = shutil.get_terminal_size()
+    lines = text.split("\n")
+    top = max(1, (rows - len(lines)) // 2 + 1)
+    output = "\x1b[2J"
+    for i, line in enumerate(lines):
+        left = max(1, (columns - len(line)) // 2 + 1)
+        output += f"\x1b[{top + i};{left}H{line}"
+    sys.stdout.write(output)
+    sys.stdout.flush()
 
-    result = flanker.run_trial(random.Random(1), "incongruent", "left", False)
 
-    assert shown == ["+", "> > < > >", ""]
-    assert result == {
-        "condition": "incongruent", "target": "left", "flankers": "right", **expected,
+def read_keys(timeout):
+    fd = sys.stdin.fileno()
+    if not select.select([fd], [], [], max(0, timeout))[0]:
+        return ""
+    data = os.read(fd, 64)
+    if not data or data == b"\x1b":
+        raise QuitTask
+    if data.startswith(b"\x1b"):
+        return ""
+    return data.decode(errors="ignore").lower()
+
+
+def discard_keys():
+    while select.select([sys.stdin], [], [], 0)[0]:
+        read_keys(0)
+
+
+def wait(ms):
+    end = time.perf_counter() + ms / 1000
+    while (left := end - time.perf_counter()) > 0:
+        read_keys(left)
+
+
+def show_message(text):
+    show(text + "\n\nPress SPACE to Continue...")
+    discard_keys()
+    while " " not in read_keys(1):
+        pass
+
+
+def get_response(onset):
+    end = onset + RESPONSE_WINDOW_MS / 1000
+    while (left := end - time.perf_counter()) > 0:
+        keys = read_keys(left)
+        rt = (time.perf_counter() - onset) * 1000
+        for key in keys:
+            if key in KEYS:
+                return KEYS[key], rt
+    return None, None
+
+
+def run_trial(rng, condition, target, feedback):
+    flankers = flankers_for(condition, target)
+    side, centre = SYMBOLS[flankers], SYMBOLS[target]
+
+    show("+")
+    wait(FIXATION_MS)
+
+    discard_keys()
+    show(" ".join([side, side, centre, side, side]))
+    response, rt = get_response(time.perf_counter())
+    correct = response == target
+
+    if feedback:
+        show("Correct" if correct else "Incorrect" if response else "Too slow")
+        wait(FEEDBACK_MS)
+
+    show()
+    wait(rng.uniform(*ITI_RANGE_MS))
+
+    return {
+        "condition": condition,
+        "target": target,
+        "flankers": flankers,
+        "response": response or "",
+        "correct": int(correct),
+        "rt_ms": "" if rt is None else round(rt, 1),
     }
 
 
-def test_print_summary_uses_correct_main_trials_only(capsys):
-    def row(phase, condition, correct, rt_ms):
-        return {"phase": phase, "condition": condition, "correct": correct, "rt_ms": rt_ms}
+def run_task(rng, args, save):
+    show_message(
+        "You will see a row of five symbols.\n"
+        "Respond to the arrow in the CENTRE.\n"
+        "Ignore the others.\n\n"
+        "Centre arrow <  press F\n"
+        "Centre arrow >  press J\n\n"
+        "Keep your index fingers on F and J.\n"
+        "Tap the keys, do not hold them.\n"
+        "Be as quick and accurate as you can."
+    )
 
-    flanker.print_summary([
-        row("practice", "congruent", 1, 9000),
-        row("main", "congruent", 1, 400),
-        row("main", "incongruent", 1, 450),
-        row("main", "incongruent", 0, 9000),
-        row("main", "incongruent", 0, ""),
-    ])
+    if not args.no_practice:
+        show_message("First, a short practice with feedback.")
+        for number, (condition, target) in enumerate(build_block(rng, PRACTICE_REPS), 1):
+            save("practice", 0, number, run_trial(rng, condition, target, True))
+        show_message("Practice finished.\nThere is no feedback from here on.")
 
-    assert "Flanker effect (incongruent - congruent): 50 ms" in capsys.readouterr().out
+    for block in range(1, args.blocks + 1):
+        for number, (condition, target) in enumerate(build_block(rng, args.reps), 1):
+            save("main", block, number, run_trial(rng, condition, target, False))
+        if block < args.blocks:
+            show_message(f"Block {block} of {args.blocks} finished.\nTake a short break.")
+
+    show_message("The task is finished. Thank you!")
 
 
-def test_positive_int():
-    assert flanker.positive_int("3") == 3
-    with pytest.raises(argparse.ArgumentTypeError):
-        flanker.positive_int("0")
+def print_summary(rows):
+    main_rows = [r for r in rows if r["phase"] == "main"]
+    if not main_rows:
+        print("No main trials were completed.")
+        return
+    means = {}
+    print(f"\n{'condition':<13}{'trials':>7}{'accuracy':>10}{'mean RT':>10}")
+    for condition in CONDITIONS:
+        subset = [r for r in main_rows if r["condition"] == condition]
+        if not subset:
+            continue
+        rts = [r["rt_ms"] for r in subset if r["correct"]]
+        if rts:
+            means[condition] = mean(rts)
+        rt_text = f"{means[condition]:.0f} ms" if rts else "n/a"
+        accuracy = mean(r["correct"] for r in subset)
+        print(f"{condition:<13}{len(subset):>7}{accuracy:>10.1%}{rt_text:>10}")
+    if "congruent" in means and "incongruent" in means:
+        effect = means["incongruent"] - means["congruent"]
+        print(f"\nFlanker effect (incongruent - congruent): {effect:.0f} ms")
+
+
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Eriksen flanker task (terminal version)")
+    parser.add_argument("participant", nargs="?", help="participant ID (asked for if omitted)")
+    parser.add_argument("--blocks", type=positive_int, default=3, help="main blocks (default 3)")
+    parser.add_argument("--reps", type=positive_int, default=8,
+                        help="repeats of the 6 trial types per block (default 8 = 48 trials)")
+    parser.add_argument("--seed", type=int, help="random seed, to reproduce a trial order")
+    parser.add_argument("--no-practice", action="store_true", help="skip the practice trials")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("Run this directly in a terminal window.")
+    participant = (args.participant or input("Participant ID: ")).strip()
+    if not participant:
+        sys.exit("A participant ID is required.")
+    seed = args.seed if args.seed is not None else random.randrange(2**32)
+    rng = random.Random(seed)
+    started = datetime.now()
+
+    DATA_DIR.mkdir(exist_ok=True)
+    safe_id = re.sub(r"[^\w-]+", "_", participant)
+    path = DATA_DIR / f"flanker_terminal_{safe_id}_{started:%Y%m%d_%H%M%S}.csv"
+    rows = []
+    stopped = False
+
+    with open(path, "x", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, FIELDS)
+        writer.writeheader()
+
+        def save(phase, block, trial, result):
+            row = {
+                "participant": participant, "seed": seed,
+                "started": started.isoformat(timespec="seconds"),
+                "phase": phase, "block": block, "trial": trial, **result,
+            }
+            rows.append(row)
+            writer.writerow(row)
+            file.flush()
+
+        terminal_settings = termios.tcgetattr(sys.stdin)
+        try:
+            tty.setcbreak(sys.stdin)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[1m")
+            run_task(rng, args, save)
+        except (QuitTask, KeyboardInterrupt):
+            stopped = True
+        finally:
+            sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, terminal_settings)
+
+    if stopped:
+        print("Stopped early. Completed trials were saved.")
+    print_summary(rows)
+    print(f"Data: {path}")
+
+
+if __name__ == "__main__":
+    main()
