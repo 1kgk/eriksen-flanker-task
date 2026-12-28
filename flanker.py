@@ -29,7 +29,10 @@ FIELDS = [
     "target", "flankers", "response", "correct", "rt_ms",
 ]
 
+
 class QuitTask(Exception):
+    pass
+
 
 def flankers_for(condition, target):
     if condition == "congruent":
